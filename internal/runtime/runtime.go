@@ -58,6 +58,12 @@ type Runtime interface {
 	// listens. Returns host and port reachable from the edvabe process.
 	AgentEndpoint(sandboxID string) (host string, port int, err error)
 
+	// State reports the container's current state, so the sandbox
+	// manager can notice a container stopped or paused outside edvabe.
+	// A container in a transitional state (dead, removing, created,
+	// restarting) is an error.
+	State(ctx context.Context, sandboxID string) (ContainerState, error)
+
 	// ListManaged returns every edvabe-managed container currently on
 	// the host, including paused and stopped ones. Used on startup to
 	// rehydrate the sandbox registry after edvabe restarts. Containers
@@ -72,7 +78,8 @@ type Runtime interface {
 // reader so the stamping and extraction stay in sync.
 const LabelMetaPrefix = "edvabe.meta."
 
-// ContainerState is the normalized runtime state reported by ListManaged.
+// ContainerState is the normalized runtime state reported by State and
+// ListManaged.
 // Backends map their native states into this small set so the sandbox
 // manager doesn't need to know Docker-specific strings.
 type ContainerState string

@@ -1634,3 +1634,168 @@ func TestCreateDestroysContainerWhenReadyProbeFails(t *testing.T) {
 	}
 	_ = rt
 }
+
+// The registry still says running when a container is stopped outside
+// edvabe (docker stop, a crash); connect must start it again.
+func TestConnectStartsContainerStoppedOutsideEdvabe(t *testing.T) {
+	clk := newFakeClock(time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC))
+	m, rt, ap := newTestManagerWithPolicy(t, clk, 0, 0, 0)
+	ctx := context.Background()
+
+	s, err := m.Create(ctx, CreateOptions{Timeout: time.Hour})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if err := rt.Stop(ctx, s.ID); err != nil {
+		t.Fatalf("runtime Stop: %v", err)
+	}
+	initialInits := ap.inits
+
+	got, resumed, err := m.Connect(ctx, s.ID, time.Hour)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	if !resumed {
+		t.Error("Connect on a container stopped outside edvabe did not report resumed")
+	}
+	if rt.IsStopped(s.ID) {
+		t.Error("container still stopped after Connect")
+	}
+	if got.State != StateRunning || got.PauseMode != "" {
+		t.Errorf("state = %q/%q, want running", got.State, got.PauseMode)
+	}
+	if ap.inits != initialInits+1 {
+		t.Errorf("InitAgent calls = %d, want %d (fresh envd after start)", ap.inits, initialInits+1)
+	}
+}
+
+func TestConnectUnpausesContainerPausedOutsideEdvabe(t *testing.T) {
+	clk := newFakeClock(time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC))
+	m, rt := newTestManagerWithRuntime(t, clk)
+	ctx := context.Background()
+
+	s, err := m.Create(ctx, CreateOptions{Timeout: time.Hour})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if err := rt.Pause(ctx, s.ID); err != nil {
+		t.Fatalf("runtime Pause: %v", err)
+	}
+
+	_, resumed, err := m.Connect(ctx, s.ID, time.Hour)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	if !resumed {
+		t.Error("Connect on a container paused outside edvabe did not report resumed")
+	}
+	if rt.IsPaused(s.ID) {
+		t.Error("container still paused after Connect")
+	}
+}
+
+// failingStartRuntime wraps a noop runtime and rejects Start calls.
+type failingStartRuntime struct {
+	*noop.Runtime
+}
+
+func (f *failingStartRuntime) Start(ctx context.Context, sandboxID string) error {
+	return errors.New("start kaputt")
+}
+
+func TestConnectReportsStartFailureAndRecordsStoppedState(t *testing.T) {
+	clk := newFakeClock(time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC))
+	rt := &failingStartRuntime{Runtime: noop.New()}
+	m, err := NewManager(Options{Runtime: rt, Agent: &stubAgent{port: 49983}, Clock: clk})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	ctx := context.Background()
+
+	s, err := m.Create(ctx, CreateOptions{Timeout: time.Hour})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if err := rt.Stop(ctx, s.ID); err != nil {
+		t.Fatalf("runtime Stop: %v", err)
+	}
+
+	if _, _, err := m.Connect(ctx, s.ID, time.Hour); err == nil || !strings.Contains(err.Error(), "start kaputt") {
+		t.Fatalf("Connect err = %v, want the start failure", err)
+	}
+	got, err := m.Get(s.ID)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got.State != StatePaused || got.PauseMode != PauseStopped {
+		t.Errorf("state = %q/%q, want paused/stopped", got.State, got.PauseMode)
+	}
+}
+
+func TestConnectReportsMissingContainer(t *testing.T) {
+	clk := newFakeClock(time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC))
+	m, rt := newTestManagerWithRuntime(t, clk)
+	ctx := context.Background()
+
+	s, err := m.Create(ctx, CreateOptions{Timeout: time.Hour})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if err := rt.Destroy(ctx, s.ID); err != nil {
+		t.Fatalf("runtime Destroy: %v", err)
+	}
+
+	if _, _, err := m.Connect(ctx, s.ID, time.Hour); err == nil || !strings.Contains(err.Error(), "container state") {
+		t.Fatalf("Connect err = %v, want a container state error", err)
+	}
+}
+
+func TestPauseRecordsContainerStoppedOutsideEdvabe(t *testing.T) {
+	clk := newFakeClock(time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC))
+	m, rt := newTestManagerWithRuntime(t, clk)
+	ctx := context.Background()
+
+	s, err := m.Create(ctx, CreateOptions{Timeout: time.Hour})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if err := rt.Stop(ctx, s.ID); err != nil {
+		t.Fatalf("runtime Stop: %v", err)
+	}
+
+	if err := m.Pause(ctx, s.ID); err != nil {
+		t.Fatalf("Pause: %v", err)
+	}
+	got, _ := m.Get(s.ID)
+	if got.State != StatePaused || got.PauseMode != PauseStopped {
+		t.Errorf("state = %q/%q, want paused/stopped", got.State, got.PauseMode)
+	}
+	if rt.IsPaused(s.ID) {
+		t.Error("Pause ran docker pause on a stopped container")
+	}
+}
+
+func TestResumeStartsContainerStoppedOutsideEdvabe(t *testing.T) {
+	clk := newFakeClock(time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC))
+	m, rt := newTestManagerWithRuntime(t, clk)
+	ctx := context.Background()
+
+	s, err := m.Create(ctx, CreateOptions{Timeout: time.Hour})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if err := rt.Stop(ctx, s.ID); err != nil {
+		t.Fatalf("runtime Stop: %v", err)
+	}
+
+	if err := m.Resume(ctx, s.ID); err != nil {
+		t.Fatalf("Resume: %v", err)
+	}
+	if rt.IsStopped(s.ID) {
+		t.Error("container still stopped after Resume")
+	}
+	got, _ := m.Get(s.ID)
+	if got.State != StateRunning {
+		t.Errorf("State = %q, want running", got.State)
+	}
+}

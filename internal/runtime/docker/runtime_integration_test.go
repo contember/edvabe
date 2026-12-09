@@ -319,3 +319,50 @@ func TestDockerRuntimeCreateRequiresImage(t *testing.T) {
 		t.Error("Create with empty Image should fail")
 	}
 }
+
+func TestDockerRuntimeStateFollowsContainer(t *testing.T) {
+	r := newTestRuntime(t)
+	ctx := context.Background()
+
+	sid := uniqueSandboxID(t)
+	t.Cleanup(func() { _ = r.Destroy(ctx, sid) })
+
+	if _, err := r.Create(ctx, runtime.CreateRequest{
+		SandboxID: sid,
+		Image:     testImage,
+	}); err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+
+	steps := []struct {
+		name string
+		do   func(context.Context, string) error
+		want runtime.ContainerState
+	}{
+		{"create", nil, runtime.ContainerStateRunning},
+		{"pause", r.Pause, runtime.ContainerStatePaused},
+		{"unpause", r.Unpause, runtime.ContainerStateRunning},
+		{"stop", r.Stop, runtime.ContainerStateStopped},
+	}
+	for _, step := range steps {
+		if step.do != nil {
+			if err := step.do(ctx, sid); err != nil {
+				t.Fatalf("%s: %v", step.name, err)
+			}
+		}
+		got, err := r.State(ctx, sid)
+		if err != nil {
+			t.Fatalf("State after %s: %v", step.name, err)
+		}
+		if got != step.want {
+			t.Errorf("State after %s = %q, want %q", step.name, got, step.want)
+		}
+	}
+
+	if err := r.Destroy(ctx, sid); err != nil {
+		t.Fatalf("Destroy: %v", err)
+	}
+	if _, err := r.State(ctx, sid); err == nil {
+		t.Error("State of a removed container should fail")
+	}
+}

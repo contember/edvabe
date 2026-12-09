@@ -400,6 +400,16 @@ usually re-extends shortly after), paused sandboxes get a past
 `ExpiresAt` (their lifecycle is ruled by `FreezeDuration` /
 `StoppedGCAfter`, not the running-TTL check).
 
+While edvabe runs, the registry is not told when a container stops
+or pauses outside it (`docker stop`, the Docker Desktop dashboard, a
+crashed init process). `connect`, `pause`, `GET /sandboxes/{id}`, the
+legacy `resume` and the dashboard's resume check the container's live
+state (`Runtime.State`) for a sandbox the registry holds as running and
+record a stopped or paused container as paused, so connect resumes it
+like a demoted sandbox: `docker start`, then a fresh `/init`. The list
+and the proxy still report the registry state until one of those calls
+runs.
+
 Pre-rehydration containers (created before v0.1.2) still reconstruct
 with state + metadata + resource limits, but their envd/traffic
 tokens cannot be recovered. SDK reconnect against those sandboxes
