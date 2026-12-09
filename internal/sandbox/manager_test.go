@@ -1890,8 +1890,9 @@ func TestConnectResumesStoppedContainerPastRunningTTL(t *testing.T) {
 	}
 }
 
-// blockingStateRuntime holds the first State call until release is
-// closed, so a test can run a second call while the first is in flight.
+// blockingStateRuntime reads the state on the first State call, then
+// holds the answer until release is closed, so a test can change the
+// sandbox while that (now stale) reading is in flight.
 type blockingStateRuntime struct {
 	*noop.Runtime
 	entered chan struct{}
@@ -1899,25 +1900,100 @@ type blockingStateRuntime struct {
 	once    sync.Once
 }
 
+func newBlockingStateRuntime() *blockingStateRuntime {
+	return &blockingStateRuntime{Runtime: noop.New(), entered: make(chan struct{}), release: make(chan struct{})}
+}
+
 func (b *blockingStateRuntime) State(ctx context.Context, id string) (runtime.ContainerState, error) {
+	state, err := b.Runtime.State(ctx, id)
 	first := false
 	b.once.Do(func() { first = true })
 	if first {
 		close(b.entered)
 		<-b.release
 	}
-	return b.Runtime.State(ctx, id)
+	return state, err
+}
+
+func newManagerWithBlockingState(t *testing.T, clk *fakeClock) (*Manager, *blockingStateRuntime) {
+	t.Helper()
+	rt := newBlockingStateRuntime()
+	m, err := NewManager(Options{Runtime: rt, Agent: &stubAgent{port: 49983}, Clock: clk})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	return m, rt
+}
+
+// A GET read the container as running; the watchdog then paused the
+// sandbox on timeout. The stale reading must not set it back to running.
+func TestRefreshDoesNotUndoConcurrentTimeoutPause(t *testing.T) {
+	clk := newFakeClock(time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC))
+	m, rt := newManagerWithBlockingState(t, clk)
+	ctx := context.Background()
+
+	s, err := m.Create(ctx, CreateOptions{Timeout: 30 * time.Second, OnTimeout: OnTimeoutPause})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	done := make(chan error)
+	go func() {
+		_, err := m.Refresh(ctx, s.ID)
+		done <- err
+	}()
+	<-rt.entered
+	clk.Advance(31 * time.Second)
+	m.EnforceTimeouts(ctx)
+	close(rt.release)
+	if err := <-done; err != nil {
+		t.Fatalf("Refresh: %v", err)
+	}
+
+	got, _ := m.Get(s.ID)
+	if got.State != StatePaused || got.PauseMode != PauseFrozen {
+		t.Errorf("state = %q/%q, want paused/frozen (container is paused)", got.State, got.PauseMode)
+	}
+}
+
+// A GET read the container as stopped; connect then started it. The
+// stale reading must not record the running sandbox as stopped.
+func TestRefreshDoesNotUndoConcurrentConnect(t *testing.T) {
+	clk := newFakeClock(time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC))
+	m, rt := newManagerWithBlockingState(t, clk)
+	ctx := context.Background()
+
+	s, err := m.Create(ctx, CreateOptions{Timeout: time.Hour})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if err := rt.Stop(ctx, s.ID); err != nil {
+		t.Fatalf("runtime Stop: %v", err)
+	}
+	done := make(chan error)
+	go func() {
+		_, err := m.Refresh(ctx, s.ID)
+		done <- err
+	}()
+	<-rt.entered
+	if _, resumed, err := m.Connect(ctx, s.ID, time.Hour); err != nil || !resumed {
+		t.Fatalf("Connect = resumed %v, err %v; want resumed", resumed, err)
+	}
+	close(rt.release)
+	if err := <-done; err != nil {
+		t.Fatalf("Refresh: %v", err)
+	}
+
+	got, _ := m.Get(s.ID)
+	if got.State != StateRunning {
+		t.Errorf("state = %q/%q, want running (container is running)", got.State, got.PauseMode)
+	}
 }
 
 // A GET that records the stopped state while connect is inspecting the
 // container must not make connect answer 200 without starting it.
 func TestConnectStartsContainerWhenConcurrentRefreshRecordedStop(t *testing.T) {
 	clk := newFakeClock(time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC))
-	rt := &blockingStateRuntime{Runtime: noop.New(), entered: make(chan struct{}), release: make(chan struct{})}
-	m, err := NewManager(Options{Runtime: rt, Agent: &stubAgent{port: 49983}, Clock: clk})
-	if err != nil {
-		t.Fatalf("NewManager: %v", err)
-	}
+	m, rt := newManagerWithBlockingState(t, clk)
 	ctx := context.Background()
 
 	s, err := m.Create(ctx, CreateOptions{Timeout: time.Hour})

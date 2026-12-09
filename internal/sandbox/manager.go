@@ -542,9 +542,7 @@ func (m *Manager) Connect(ctx context.Context, id string, timeout time.Duration)
 	}
 
 	m.mu.Lock()
-	s.State = StateRunning
-	s.PauseMode = ""
-	s.PausedAt = time.Time{}
+	s.setState(StateRunning, "", time.Time{})
 	m.mu.Unlock()
 	return s, true, nil
 }
@@ -553,6 +551,9 @@ func (m *Manager) Connect(ctx context.Context, id string, timeout time.Duration)
 // so one stopped, paused or unpaused outside edvabe (docker stop, a crash)
 // takes the matching resume path. A removed container drops the sandbox.
 func (m *Manager) syncContainerState(ctx context.Context, s *Sandbox) error {
+	m.mu.RLock()
+	gen := s.stateGen
+	m.mu.RUnlock()
 	state, err := m.rt.State(ctx, s.ID)
 	if errors.Is(err, runtime.ErrContainerNotFound) {
 		m.mu.Lock()
@@ -567,26 +568,26 @@ func (m *Manager) syncContainerState(ctx context.Context, s *Sandbox) error {
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	if s.stateGen != gen {
+		// Another call changed the state while Docker was read; the reading is stale.
+		return nil
+	}
 	now := m.clock.Now()
 	switch state {
 	case runtime.ContainerStateStopped:
 		if s.State != StatePaused {
-			s.State = StatePaused
-			s.PausedAt = now
+			s.setState(StatePaused, PauseStopped, now)
+		} else if s.PauseMode != PauseStopped {
+			s.setState(StatePaused, PauseStopped, s.PausedAt)
 		}
-		s.PauseMode = PauseStopped
 	case runtime.ContainerStatePaused:
 		if s.State != StatePaused {
-			s.State = StatePaused
-			s.PauseMode = PauseFrozen
-			s.PausedAt = now
+			s.setState(StatePaused, PauseFrozen, now)
 		}
 	case runtime.ContainerStateRunning:
 		// A stopped sandbox keeps its mode: envd was restarted and needs /init.
 		if s.State == StatePaused && s.PauseMode == PauseFrozen {
-			s.State = StateRunning
-			s.PauseMode = ""
-			s.PausedAt = time.Time{}
+			s.setState(StateRunning, "", time.Time{})
 			if !s.ExpiresAt.After(now) {
 				s.ExpiresAt = now.Add(DefaultTimeout)
 			}
@@ -657,9 +658,7 @@ func (m *Manager) Pause(ctx context.Context, id string) error {
 		return fmt.Errorf("sandbox: pause %q: %w", id, err)
 	}
 	m.mu.Lock()
-	s.State = StatePaused
-	s.PauseMode = PauseFrozen
-	s.PausedAt = m.clock.Now()
+	s.setState(StatePaused, PauseFrozen, m.clock.Now())
 	m.mu.Unlock()
 	return nil
 }
@@ -696,9 +695,7 @@ func (m *Manager) Stop(ctx context.Context, id string) error {
 		return fmt.Errorf("sandbox: stop %q: %w", id, err)
 	}
 	m.mu.Lock()
-	s.State = StatePaused
-	s.PauseMode = PauseStopped
-	s.PausedAt = m.clock.Now()
+	s.setState(StatePaused, PauseStopped, m.clock.Now())
 	m.mu.Unlock()
 	return nil
 }
@@ -735,9 +732,7 @@ func (m *Manager) Resume(ctx context.Context, id string) error {
 		}
 	}
 	m.mu.Lock()
-	s.State = StateRunning
-	s.PauseMode = ""
-	s.PausedAt = time.Time{}
+	s.setState(StateRunning, "", time.Time{})
 	m.mu.Unlock()
 	return nil
 }
@@ -853,9 +848,7 @@ func (m *Manager) EnforceTimeouts(ctx context.Context) []string {
 			// A container stopped outside edvabe cannot be frozen; keep its files.
 			if st, serr := m.rt.State(ctx, e.id); serr == nil && st == runtime.ContainerStateStopped {
 				m.mu.Lock()
-				e.sbx.State = StatePaused
-				e.sbx.PauseMode = PauseStopped
-				e.sbx.PausedAt = now
+				e.sbx.setState(StatePaused, PauseStopped, now)
 				m.mu.Unlock()
 				touched = append(touched, e.id)
 				continue
@@ -870,9 +863,7 @@ func (m *Manager) EnforceTimeouts(ctx context.Context) []string {
 			continue
 		}
 		m.mu.Lock()
-		e.sbx.State = StatePaused
-		e.sbx.PauseMode = PauseFrozen
-		e.sbx.PausedAt = now
+		e.sbx.setState(StatePaused, PauseFrozen, now)
 		m.mu.Unlock()
 		touched = append(touched, e.id)
 	}
@@ -884,8 +875,7 @@ func (m *Manager) EnforceTimeouts(ctx context.Context) []string {
 			continue
 		}
 		m.mu.Lock()
-		e.sbx.PauseMode = PauseStopped
-		e.sbx.PausedAt = now
+		e.sbx.setState(StatePaused, PauseStopped, now)
 		m.mu.Unlock()
 		touched = append(touched, e.id)
 	}
