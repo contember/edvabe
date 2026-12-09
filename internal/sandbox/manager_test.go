@@ -2027,3 +2027,82 @@ func TestConnectStartsContainerWhenConcurrentRefreshRecordedStop(t *testing.T) {
 		t.Error("container still stopped after Connect")
 	}
 }
+
+// Pause-on-timeout cannot freeze a container stopped outside edvabe; it
+// must keep the sandbox and its files as stopped, not destroy them.
+func TestEnforceTimeoutsKeepsStoppedContainerOnPauseTimeout(t *testing.T) {
+	clk := newFakeClock(time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC))
+	m, rt := newTestManagerWithRuntime(t, clk)
+	ctx := context.Background()
+
+	s, err := m.Create(ctx, CreateOptions{Timeout: 30 * time.Second, OnTimeout: OnTimeoutPause})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if err := rt.Stop(ctx, s.ID); err != nil {
+		t.Fatalf("runtime Stop: %v", err)
+	}
+	clk.Advance(31 * time.Second)
+	m.EnforceTimeouts(ctx)
+
+	got, err := m.Get(s.ID)
+	if err != nil {
+		t.Fatalf("Get after the timeout: %v", err)
+	}
+	if got.State != StatePaused || got.PauseMode != PauseStopped {
+		t.Errorf("state = %q/%q, want paused/stopped", got.State, got.PauseMode)
+	}
+	if !rt.IsStopped(s.ID) {
+		t.Error("container was removed")
+	}
+	if _, resumed, err := m.Connect(ctx, s.ID, time.Hour); err != nil || !resumed {
+		t.Errorf("Connect = resumed %v, err %v; want resumed", resumed, err)
+	}
+}
+
+// The watchdog read the container as stopped after a failed pause; a
+// connect then started it. The stale reading must not record the running
+// sandbox as stopped.
+func TestEnforceTimeoutsDoesNotUndoConcurrentConnect(t *testing.T) {
+	clk := newFakeClock(time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC))
+	m, rt := newManagerWithBlockingState(t, clk)
+	ctx := context.Background()
+
+	s, err := m.Create(ctx, CreateOptions{Timeout: 30 * time.Second, OnTimeout: OnTimeoutPause})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if err := rt.Stop(ctx, s.ID); err != nil {
+		t.Fatalf("runtime Stop: %v", err)
+	}
+	clk.Advance(31 * time.Second)
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(rt.release) }) }
+	t.Cleanup(release)
+	done := make(chan struct{})
+	go func() {
+		m.EnforceTimeouts(ctx)
+		close(done)
+	}()
+	select {
+	case <-rt.entered:
+	case <-done:
+		t.Fatal("sweep finished without reading the container state")
+	}
+	if _, resumed, err := m.Connect(ctx, s.ID, time.Hour); err != nil || !resumed {
+		t.Fatalf("Connect = resumed %v, err %v; want resumed", resumed, err)
+	}
+	release()
+	<-done
+
+	got, err := m.Get(s.ID)
+	if err != nil {
+		t.Fatalf("Get after the sweep: %v", err)
+	}
+	if got.State != StateRunning {
+		t.Errorf("state = %q/%q, want running (container is running)", got.State, got.PauseMode)
+	}
+	if rt.IsStopped(s.ID) {
+		t.Error("container stopped")
+	}
+}

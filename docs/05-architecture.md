@@ -414,6 +414,11 @@ its running TTL, so a kill-on-timeout sandbox is kept until GC. The
 list and the proxy still report the registry state until one of those
 calls runs.
 
+When pause-on-timeout finds the container already stopped, the sandbox
+is recorded as paused/stopped instead of destroyed. If another call
+changed the sandbox since the sweep's snapshot (`stateGen`), the sweep
+leaves it to the next one.
+
 Pre-rehydration containers (created before v0.1.2) still reconstruct
 with state + metadata + resource limits, but their envd/traffic
 tokens cannot be recovered. SDK reconnect against those sandboxes
