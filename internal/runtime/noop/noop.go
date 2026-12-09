@@ -155,6 +155,9 @@ func (r *Runtime) Pause(ctx context.Context, sandboxID string) error {
 	if !ok {
 		return fmt.Errorf("noop: sandbox %q not found", sandboxID)
 	}
+	if e.stopped {
+		return fmt.Errorf("noop: sandbox %q is not running", sandboxID)
+	}
 	e.paused = true
 	return nil
 }
@@ -165,6 +168,9 @@ func (r *Runtime) Unpause(ctx context.Context, sandboxID string) error {
 	e, ok := r.sandboxes[sandboxID]
 	if !ok {
 		return fmt.Errorf("noop: sandbox %q not found", sandboxID)
+	}
+	if !e.paused {
+		return fmt.Errorf("noop: sandbox %q is not paused", sandboxID)
 	}
 	e.paused = false
 	return nil
@@ -227,7 +233,7 @@ func (r *Runtime) State(ctx context.Context, sandboxID string) (runtime.Containe
 	defer r.mu.RUnlock()
 	e, ok := r.sandboxes[sandboxID]
 	if !ok {
-		return "", fmt.Errorf("noop: sandbox %q not found", sandboxID)
+		return "", fmt.Errorf("noop: sandbox %q: %w", sandboxID, runtime.ErrContainerNotFound)
 	}
 	return e.state(), nil
 }

@@ -419,14 +419,14 @@ func (m *Manager) Get(id string) (*Sandbox, error) {
 	return s, nil
 }
 
-// Refresh returns the sandbox like Get, after checking the container of
-// a sandbox the registry holds as running (see syncContainerState).
+// Refresh returns the sandbox like Get, after recording its container's
+// live state (see syncContainerState).
 func (m *Manager) Refresh(ctx context.Context, id string) (*Sandbox, error) {
 	s, err := m.Get(id)
 	if err != nil {
 		return nil, err
 	}
-	if _, err := m.syncContainerState(ctx, s); err != nil {
+	if err := m.syncContainerState(ctx, s); err != nil {
 		return nil, fmt.Errorf("sandbox: refresh %q: %w", id, err)
 	}
 	return s, nil
@@ -491,14 +491,17 @@ func (m *Manager) SetTimeout(id string, timeout time.Duration) error {
 // snapshot. A paused sandbox is resumed through the runtime: frozen
 // sandboxes get `docker unpause` (instant), stopped ones get `docker
 // start` followed by a fresh agent Ping + InitAgent so envd has the
-// access token again. A sandbox the registry holds as running whose
-// container was stopped or paused outside edvabe is resumed the same way.
+// access token again. The container's live state decides the path, so a
+// container stopped or paused outside edvabe is resumed the same way.
 // resumed reports whether the sandbox was paused, which the API answers
 // with 201 instead of 200.
 func (m *Manager) Connect(ctx context.Context, id string, timeout time.Duration) (s *Sandbox, resumed bool, err error) {
 	// The SDKs may omit the timeout (Python 2.64 sends `{}`); the API default is 300 s.
 	if timeout <= 0 {
 		timeout = DefaultTimeout
+	}
+	if err := m.syncContainerStateByID(ctx, id); err != nil {
+		return nil, false, fmt.Errorf("sandbox: connect %q: %w", id, err)
 	}
 	m.mu.Lock()
 	s, ok := m.sandboxes[id]
@@ -524,14 +527,7 @@ func (m *Manager) Connect(ctx context.Context, id string, timeout time.Duration)
 	m.mu.Unlock()
 
 	if priorState != StatePaused {
-		mode, err := m.syncContainerState(ctx, s)
-		if err != nil {
-			return nil, false, fmt.Errorf("sandbox: connect %q: %w", id, err)
-		}
-		if mode == "" {
-			return s, false, nil
-		}
-		priorMode = mode
+		return s, false, nil
 	}
 
 	switch priorMode {
@@ -553,40 +549,58 @@ func (m *Manager) Connect(ctx context.Context, id string, timeout time.Duration)
 	return s, true, nil
 }
 
-// syncContainerState checks the container of a sandbox the registry holds
-// as running. One stopped or paused outside edvabe (docker stop, a crashed
-// init process) is recorded as paused in the matching mode, so the resume
-// path brings it back and a failed resume leaves an accurate state.
-// Returns the recorded mode, or "" when the registry state stands.
-func (m *Manager) syncContainerState(ctx context.Context, s *Sandbox) (PauseMode, error) {
-	m.mu.RLock()
-	running := s.State == StateRunning
-	m.mu.RUnlock()
-	if !running {
-		return "", nil
-	}
+// syncContainerState records the container's live state in the registry,
+// so one stopped, paused or unpaused outside edvabe (docker stop, a crash)
+// takes the matching resume path. A removed container drops the sandbox.
+func (m *Manager) syncContainerState(ctx context.Context, s *Sandbox) error {
 	state, err := m.rt.State(ctx, s.ID)
-	if err != nil {
-		return "", fmt.Errorf("container state: %w", err)
+	if errors.Is(err, runtime.ErrContainerNotFound) {
+		m.mu.Lock()
+		if m.sandboxes[s.ID] == s {
+			delete(m.sandboxes, s.ID)
+		}
+		m.mu.Unlock()
+		return ErrNotFound
 	}
-	var mode PauseMode
-	switch state {
-	case runtime.ContainerStateStopped:
-		mode = PauseStopped
-	case runtime.ContainerStatePaused:
-		mode = PauseFrozen
-	default:
-		return "", nil
+	if err != nil {
+		return fmt.Errorf("container state: %w", err)
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	if s.State != StateRunning {
-		return "", nil
+	now := m.clock.Now()
+	switch state {
+	case runtime.ContainerStateStopped:
+		if s.State != StatePaused {
+			s.State = StatePaused
+			s.PausedAt = now
+		}
+		s.PauseMode = PauseStopped
+	case runtime.ContainerStatePaused:
+		if s.State != StatePaused {
+			s.State = StatePaused
+			s.PauseMode = PauseFrozen
+			s.PausedAt = now
+		}
+	case runtime.ContainerStateRunning:
+		// A stopped sandbox keeps its mode: envd was restarted and needs /init.
+		if s.State == StatePaused && s.PauseMode == PauseFrozen {
+			s.State = StateRunning
+			s.PauseMode = ""
+			s.PausedAt = time.Time{}
+			if !s.ExpiresAt.After(now) {
+				s.ExpiresAt = now.Add(DefaultTimeout)
+			}
+		}
 	}
-	s.State = StatePaused
-	s.PauseMode = mode
-	s.PausedAt = m.clock.Now()
-	return mode, nil
+	return nil
+}
+
+func (m *Manager) syncContainerStateByID(ctx context.Context, id string) error {
+	s, err := m.Get(id)
+	if err != nil {
+		return err
+	}
+	return m.syncContainerState(ctx, s)
 }
 
 // resumeStopped boots a demoted sandbox: `docker start`, re-resolve the
@@ -624,6 +638,9 @@ func (m *Manager) resumeStopped(ctx context.Context, s *Sandbox) error {
 // in the registry — Connect unpauses it. Long-paused sandboxes are
 // demoted to PauseStopped by the reaper; see EnforceTimeouts.
 func (m *Manager) Pause(ctx context.Context, id string) error {
+	if err := m.syncContainerStateByID(ctx, id); err != nil {
+		return fmt.Errorf("sandbox: pause %q: %w", id, err)
+	}
 	m.mu.Lock()
 	s, ok := m.sandboxes[id]
 	if !ok {
@@ -636,15 +653,6 @@ func (m *Manager) Pause(ctx context.Context, id string) error {
 	}
 	m.mu.Unlock()
 
-	// A container already stopped or paused outside edvabe is recorded
-	// as such; `docker pause` would fail on a stopped one.
-	mode, err := m.syncContainerState(ctx, s)
-	if err != nil {
-		return fmt.Errorf("sandbox: pause %q: %w", id, err)
-	}
-	if mode != "" {
-		return nil
-	}
 	if err := m.rt.Pause(ctx, id); err != nil {
 		return fmt.Errorf("sandbox: pause %q: %w", id, err)
 	}
@@ -663,6 +671,9 @@ func (m *Manager) Pause(ctx context.Context, id string) error {
 // are a no-op. Exists so dashboard / ops flows can reclaim RAM without
 // waiting for FreezeDuration.
 func (m *Manager) Stop(ctx context.Context, id string) error {
+	if err := m.syncContainerStateByID(ctx, id); err != nil {
+		return fmt.Errorf("sandbox: stop %q: %w", id, err)
+	}
 	m.mu.Lock()
 	s, ok := m.sandboxes[id]
 	if !ok {
@@ -695,29 +706,23 @@ func (m *Manager) Stop(ctx context.Context, id string) error {
 // Resume brings a paused sandbox back to running without touching its
 // TTL — unlike Connect, which also renews the deadline. Exists for
 // dashboard / ops flows that want to inspect a paused sandbox without
-// silently extending its life. No-op for running sandboxes whose
-// container is running.
+// silently extending its life. No-op for already-running sandboxes.
 func (m *Manager) Resume(ctx context.Context, id string) error {
+	if err := m.syncContainerStateByID(ctx, id); err != nil {
+		return fmt.Errorf("sandbox: resume %q: %w", id, err)
+	}
 	m.mu.Lock()
 	s, ok := m.sandboxes[id]
 	if !ok {
 		m.mu.Unlock()
 		return ErrNotFound
 	}
-	priorState := s.State
+	if s.State != StatePaused {
+		m.mu.Unlock()
+		return nil
+	}
 	priorMode := s.PauseMode
 	m.mu.Unlock()
-
-	if priorState != StatePaused {
-		mode, err := m.syncContainerState(ctx, s)
-		if err != nil {
-			return fmt.Errorf("sandbox: resume %q: %w", id, err)
-		}
-		if mode == "" {
-			return nil
-		}
-		priorMode = mode
-	}
 
 	switch priorMode {
 	case PauseStopped:
@@ -845,6 +850,16 @@ func (m *Manager) EnforceTimeouts(ctx context.Context) []string {
 	touched := append([]string(nil), toKill...)
 	for _, e := range toPause {
 		if err := m.rt.Pause(ctx, e.id); err != nil {
+			// A container stopped outside edvabe cannot be frozen; keep its files.
+			if st, serr := m.rt.State(ctx, e.id); serr == nil && st == runtime.ContainerStateStopped {
+				m.mu.Lock()
+				e.sbx.State = StatePaused
+				e.sbx.PauseMode = PauseStopped
+				e.sbx.PausedAt = now
+				m.mu.Unlock()
+				touched = append(touched, e.id)
+				continue
+			}
 			// Pause failed — fall back to destroy so we don't leave a
 			// half-state sandbox behind.
 			m.mu.Lock()

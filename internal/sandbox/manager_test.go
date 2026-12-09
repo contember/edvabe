@@ -1732,7 +1732,7 @@ func TestConnectReportsStartFailureAndRecordsStoppedState(t *testing.T) {
 	}
 }
 
-func TestConnectReportsMissingContainer(t *testing.T) {
+func TestConnectDropsSandboxWhoseContainerWasRemoved(t *testing.T) {
 	clk := newFakeClock(time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC))
 	m, rt := newTestManagerWithRuntime(t, clk)
 	ctx := context.Background()
@@ -1745,8 +1745,11 @@ func TestConnectReportsMissingContainer(t *testing.T) {
 		t.Fatalf("runtime Destroy: %v", err)
 	}
 
-	if _, _, err := m.Connect(ctx, s.ID, time.Hour); err == nil || !strings.Contains(err.Error(), "container state") {
-		t.Fatalf("Connect err = %v, want a container state error", err)
+	if _, _, err := m.Connect(ctx, s.ID, time.Hour); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("Connect err = %v, want ErrNotFound", err)
+	}
+	if _, err := m.Get(s.ID); !errors.Is(err, ErrNotFound) {
+		t.Errorf("Get after the container was removed = %v, want ErrNotFound", err)
 	}
 }
 
@@ -1797,5 +1800,183 @@ func TestResumeStartsContainerStoppedOutsideEdvabe(t *testing.T) {
 	got, _ := m.Get(s.ID)
 	if got.State != StateRunning {
 		t.Errorf("State = %q, want running", got.State)
+	}
+}
+
+// edvabe froze the sandbox itself; the container was then stopped
+// outside it. Unpause would fail, so connect must start it instead.
+func TestConnectStartsFrozenSandboxStoppedOutsideEdvabe(t *testing.T) {
+	clk := newFakeClock(time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC))
+	m, rt, ap := newTestManagerWithPolicy(t, clk, 0, 0, 0)
+	ctx := context.Background()
+
+	s, err := m.Create(ctx, CreateOptions{Timeout: time.Hour})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if err := m.Pause(ctx, s.ID); err != nil {
+		t.Fatalf("Pause: %v", err)
+	}
+	if err := rt.Stop(ctx, s.ID); err != nil {
+		t.Fatalf("runtime Stop: %v", err)
+	}
+	initialInits := ap.inits
+
+	got, resumed, err := m.Connect(ctx, s.ID, time.Hour)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	if !resumed || got.State != StateRunning {
+		t.Errorf("resumed = %v, state = %q, want true/running", resumed, got.State)
+	}
+	if rt.IsStopped(s.ID) {
+		t.Error("container still stopped after Connect")
+	}
+	if ap.inits != initialInits+1 {
+		t.Errorf("InitAgent calls = %d, want %d", ap.inits, initialInits+1)
+	}
+}
+
+func TestConnectOnFrozenSandboxUnpausedOutsideEdvabe(t *testing.T) {
+	clk := newFakeClock(time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC))
+	m, rt := newTestManagerWithRuntime(t, clk)
+	ctx := context.Background()
+
+	s, err := m.Create(ctx, CreateOptions{Timeout: time.Minute})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if err := m.Pause(ctx, s.ID); err != nil {
+		t.Fatalf("Pause: %v", err)
+	}
+	if err := rt.Unpause(ctx, s.ID); err != nil {
+		t.Fatalf("runtime Unpause: %v", err)
+	}
+	clk.Advance(2 * time.Minute)
+
+	got, _, err := m.Connect(ctx, s.ID, time.Hour)
+	if err != nil {
+		t.Fatalf("Connect: %v", err)
+	}
+	if got.State != StateRunning {
+		t.Errorf("State = %q, want running", got.State)
+	}
+	if !got.ExpiresAt.Equal(clk.Now().Add(time.Hour)) {
+		t.Errorf("ExpiresAt = %v, want now+1h", got.ExpiresAt)
+	}
+}
+
+// The running TTL lapsed before the next watchdog sweep; a stopped
+// container is a paused sandbox, so connect resumes it instead of 410.
+func TestConnectResumesStoppedContainerPastRunningTTL(t *testing.T) {
+	clk := newFakeClock(time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC))
+	m, rt := newTestManagerWithRuntime(t, clk)
+	ctx := context.Background()
+
+	s, err := m.Create(ctx, CreateOptions{Timeout: time.Minute})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if err := rt.Stop(ctx, s.ID); err != nil {
+		t.Fatalf("runtime Stop: %v", err)
+	}
+	clk.Advance(2 * time.Minute)
+
+	if _, resumed, err := m.Connect(ctx, s.ID, time.Hour); err != nil || !resumed {
+		t.Fatalf("Connect = resumed %v, err %v; want resumed", resumed, err)
+	}
+	if rt.IsStopped(s.ID) {
+		t.Error("container still stopped after Connect")
+	}
+}
+
+// blockingStateRuntime holds the first State call until release is
+// closed, so a test can run a second call while the first is in flight.
+type blockingStateRuntime struct {
+	*noop.Runtime
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (b *blockingStateRuntime) State(ctx context.Context, id string) (runtime.ContainerState, error) {
+	first := false
+	b.once.Do(func() { first = true })
+	if first {
+		close(b.entered)
+		<-b.release
+	}
+	return b.Runtime.State(ctx, id)
+}
+
+// A GET that records the stopped state while connect is inspecting the
+// container must not make connect answer 200 without starting it.
+func TestConnectStartsContainerWhenConcurrentRefreshRecordedStop(t *testing.T) {
+	clk := newFakeClock(time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC))
+	rt := &blockingStateRuntime{Runtime: noop.New(), entered: make(chan struct{}), release: make(chan struct{})}
+	m, err := NewManager(Options{Runtime: rt, Agent: &stubAgent{port: 49983}, Clock: clk})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	ctx := context.Background()
+
+	s, err := m.Create(ctx, CreateOptions{Timeout: time.Hour})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if err := rt.Stop(ctx, s.ID); err != nil {
+		t.Fatalf("runtime Stop: %v", err)
+	}
+
+	type result struct {
+		resumed bool
+		err     error
+	}
+	done := make(chan result)
+	go func() {
+		_, resumed, err := m.Connect(ctx, s.ID, time.Hour)
+		done <- result{resumed, err}
+	}()
+	<-rt.entered
+	if _, err := m.Refresh(ctx, s.ID); err != nil {
+		t.Fatalf("Refresh: %v", err)
+	}
+	close(rt.release)
+
+	r := <-done
+	if r.err != nil || !r.resumed {
+		t.Fatalf("Connect = resumed %v, err %v; want resumed", r.resumed, r.err)
+	}
+	if rt.IsStopped(s.ID) {
+		t.Error("container still stopped after Connect")
+	}
+}
+
+// Pause-on-timeout cannot freeze a container stopped outside edvabe; it
+// must keep the sandbox (and its files) as stopped, not destroy it.
+func TestEnforceTimeoutsKeepsStoppedContainerOnPauseTimeout(t *testing.T) {
+	clk := newFakeClock(time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC))
+	m, rt := newTestManagerWithRuntime(t, clk)
+	ctx := context.Background()
+
+	s, err := m.Create(ctx, CreateOptions{Timeout: 30 * time.Second, OnTimeout: OnTimeoutPause})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if err := rt.Stop(ctx, s.ID); err != nil {
+		t.Fatalf("runtime Stop: %v", err)
+	}
+	clk.Advance(31 * time.Second)
+	m.EnforceTimeouts(ctx)
+
+	got, err := m.Get(s.ID)
+	if err != nil {
+		t.Fatalf("Get after the timeout: %v", err)
+	}
+	if got.State != StatePaused || got.PauseMode != PauseStopped {
+		t.Errorf("state = %q/%q, want paused/stopped", got.State, got.PauseMode)
+	}
+	if !rt.IsStopped(s.ID) {
+		t.Error("container was removed")
 	}
 }

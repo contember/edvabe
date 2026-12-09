@@ -7,6 +7,7 @@ import (
 	"strings"
 	"time"
 
+	cerrdefs "github.com/containerd/errdefs"
 	"github.com/moby/moby/api/types/container"
 	"github.com/moby/moby/client"
 
@@ -64,6 +65,9 @@ func (r *Runtime) State(ctx context.Context, sandboxID string) (runtime.Containe
 		return "", fmt.Errorf("docker runtime: State: sandboxID is required")
 	}
 	inspect, err := r.cli.ContainerInspect(ctx, sandboxID, client.ContainerInspectOptions{})
+	if cerrdefs.IsNotFound(err) {
+		return "", fmt.Errorf("docker runtime: inspect %q: %w", sandboxID, runtime.ErrContainerNotFound)
+	}
 	if err != nil {
 		return "", fmt.Errorf("docker runtime: inspect %q: %w", sandboxID, err)
 	}

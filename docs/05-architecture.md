@@ -400,15 +400,20 @@ usually re-extends shortly after), paused sandboxes get a past
 `ExpiresAt` (their lifecycle is ruled by `FreezeDuration` /
 `StoppedGCAfter`, not the running-TTL check).
 
-While edvabe runs, the registry is not told when a container stops
-or pauses outside it (`docker stop`, the Docker Desktop dashboard, a
-crashed init process). `connect`, `pause`, `GET /sandboxes/{id}`, the
-legacy `resume` and the dashboard's resume check the container's live
-state (`Runtime.State`) for a sandbox the registry holds as running and
-record a stopped or paused container as paused, so connect resumes it
-like a demoted sandbox: `docker start`, then a fresh `/init`. The list
-and the proxy still report the registry state until one of those calls
-runs.
+While edvabe runs, the registry is not told when a container stops,
+pauses or unpauses outside it (`docker stop`, the Docker Desktop
+dashboard, a crashed init process). `connect`, `pause`, `GET
+/sandboxes/{id}`, the legacy `resume` and the dashboard's actions first
+record the container's live state (`Runtime.State`): a stopped container
+becomes paused/stopped, so connect resumes it like a demoted sandbox
+(`docker start`, then a fresh `/init`); a paused one becomes
+paused/frozen; a frozen sandbox whose container runs again becomes
+running. A removed container drops the sandbox (404). A sandbox recorded
+as stopped this way follows the paused lifecycle (`StoppedGCAfter`), not
+its running TTL, so a kill-on-timeout sandbox is kept until GC. When
+pause-on-timeout finds the container already stopped, the sandbox is
+recorded as stopped instead of destroyed. The list and the proxy still
+report the registry state until one of those calls runs.
 
 Pre-rehydration containers (created before v0.1.2) still reconstruct
 with state + metadata + resource limits, but their envd/traffic

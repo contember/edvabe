@@ -8,9 +8,14 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"io"
 	"time"
 )
+
+// ErrContainerNotFound is returned by State when the sandbox's container
+// no longer exists, e.g. after `docker rm` outside edvabe.
+var ErrContainerNotFound = errors.New("runtime: container not found")
 
 // Runtime is the interface every sandbox backend implements.
 //
@@ -58,10 +63,9 @@ type Runtime interface {
 	// listens. Returns host and port reachable from the edvabe process.
 	AgentEndpoint(sandboxID string) (host string, port int, err error)
 
-	// State reports the container's current state, so the sandbox
-	// manager can notice a container stopped or paused outside edvabe.
-	// A container in a transitional state (dead, removing, created,
-	// restarting) is an error.
+	// State reports the container's live state; transitional states
+	// (dead, removing, created, restarting) are an error, a missing
+	// container is ErrContainerNotFound.
 	State(ctx context.Context, sandboxID string) (ContainerState, error)
 
 	// ListManaged returns every edvabe-managed container currently on

@@ -14,6 +14,7 @@ package docker
 
 import (
 	"context"
+	"errors"
 	"net"
 	"strconv"
 	"testing"
@@ -362,7 +363,7 @@ func TestDockerRuntimeStateFollowsContainer(t *testing.T) {
 	if err := r.Destroy(ctx, sid); err != nil {
 		t.Fatalf("Destroy: %v", err)
 	}
-	if _, err := r.State(ctx, sid); err == nil {
-		t.Error("State of a removed container should fail")
+	if _, err := r.State(ctx, sid); !errors.Is(err, runtime.ErrContainerNotFound) {
+		t.Errorf("State of a removed container = %v, want ErrContainerNotFound", err)
 	}
 }
