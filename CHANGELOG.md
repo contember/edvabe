@@ -19,10 +19,8 @@ All notable changes to edvabe land here. Format roughly follows
   and the sandbox is reported as paused. `GET /sandboxes/{id}` reports
   such a sandbox as `paused`, `pause` records it as paused instead of
   failing with a 500, and the legacy `resume` and the dashboard's resume
-  start it. A sandbox whose container was removed answers 404. Pause on
-  timeout keeps a sandbox whose container is stopped instead of
-  destroying it. The list still shows `running` until one of these
-  calls runs.
+  start it. A sandbox whose container was removed answers 404. The list
+  still shows `running` until one of these calls runs.
 
 ## v0.4.3 — 2026-11-25
 

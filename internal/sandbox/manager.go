@@ -845,14 +845,6 @@ func (m *Manager) EnforceTimeouts(ctx context.Context) []string {
 	touched := append([]string(nil), toKill...)
 	for _, e := range toPause {
 		if err := m.rt.Pause(ctx, e.id); err != nil {
-			// A container stopped outside edvabe cannot be frozen; keep its files.
-			if st, serr := m.rt.State(ctx, e.id); serr == nil && st == runtime.ContainerStateStopped {
-				m.mu.Lock()
-				e.sbx.setState(StatePaused, PauseStopped, now)
-				m.mu.Unlock()
-				touched = append(touched, e.id)
-				continue
-			}
 			// Pause failed — fall back to destroy so we don't leave a
 			// half-state sandbox behind.
 			m.mu.Lock()
