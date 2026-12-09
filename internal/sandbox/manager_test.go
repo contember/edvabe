@@ -2076,6 +2076,9 @@ func TestEnforceTimeoutsDoesNotUndoConcurrentConnect(t *testing.T) {
 		t.Fatalf("runtime Stop: %v", err)
 	}
 	clk.Advance(31 * time.Second)
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { close(rt.release) }) }
+	t.Cleanup(release)
 	done := make(chan struct{})
 	go func() {
 		m.EnforceTimeouts(ctx)
@@ -2089,7 +2092,7 @@ func TestEnforceTimeoutsDoesNotUndoConcurrentConnect(t *testing.T) {
 	if _, resumed, err := m.Connect(ctx, s.ID, time.Hour); err != nil || !resumed {
 		t.Fatalf("Connect = resumed %v, err %v; want resumed", resumed, err)
 	}
-	close(rt.release)
+	release()
 	<-done
 
 	got, err := m.Get(s.ID)

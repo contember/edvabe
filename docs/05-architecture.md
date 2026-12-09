@@ -410,11 +410,14 @@ becomes paused/stopped, so connect resumes it like a demoted sandbox
 paused/frozen; a frozen sandbox whose container runs again becomes
 running. A removed container drops the sandbox (404). A sandbox recorded
 as stopped this way follows the paused lifecycle (`StoppedGCAfter`), not
-its running TTL, so a kill-on-timeout sandbox is kept until GC. When
-pause-on-timeout finds the container already stopped, the sandbox is
-recorded as paused/stopped instead of destroyed, unless another call
-changed it since the sweep's snapshot (`stateGen`). The list and the
-proxy still report the registry state until one of those calls runs.
+its running TTL, so a kill-on-timeout sandbox is kept until GC. The
+list and the proxy still report the registry state until one of those
+calls runs.
+
+When pause-on-timeout finds the container already stopped, the sandbox
+is recorded as paused/stopped instead of destroyed. If another call
+changed the sandbox since the sweep's snapshot (`stateGen`), the sweep
+leaves it to the next one.
 
 Pre-rehydration containers (created before v0.1.2) still reconstruct
 with state + metadata + resource limits, but their envd/traffic
