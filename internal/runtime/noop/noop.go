@@ -155,6 +155,9 @@ func (r *Runtime) Pause(ctx context.Context, sandboxID string) error {
 	if !ok {
 		return fmt.Errorf("noop: sandbox %q not found", sandboxID)
 	}
+	if e.stopped {
+		return fmt.Errorf("noop: sandbox %q is not running", sandboxID)
+	}
 	e.paused = true
 	return nil
 }
@@ -165,6 +168,9 @@ func (r *Runtime) Unpause(ctx context.Context, sandboxID string) error {
 	e, ok := r.sandboxes[sandboxID]
 	if !ok {
 		return fmt.Errorf("noop: sandbox %q not found", sandboxID)
+	}
+	if !e.paused {
+		return fmt.Errorf("noop: sandbox %q is not paused", sandboxID)
 	}
 	e.paused = false
 	return nil
@@ -222,6 +228,27 @@ func (r *Runtime) BuildImage(ctx context.Context, req runtime.BuildRequest) erro
 	return nil
 }
 
+func (r *Runtime) State(ctx context.Context, sandboxID string) (runtime.ContainerState, error) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	e, ok := r.sandboxes[sandboxID]
+	if !ok {
+		return "", fmt.Errorf("noop: sandbox %q: %w", sandboxID, runtime.ErrContainerNotFound)
+	}
+	return e.state(), nil
+}
+
+func (e *entry) state() runtime.ContainerState {
+	switch {
+	case e.stopped:
+		return runtime.ContainerStateStopped
+	case e.paused:
+		return runtime.ContainerStatePaused
+	default:
+		return runtime.ContainerStateRunning
+	}
+}
+
 // ListManaged returns every tracked sandbox as a ManagedContainer.
 // Unit tests use this path to exercise Rehydrate logic without a real
 // Docker daemon — seed entries with Create first, optionally
@@ -231,13 +258,7 @@ func (r *Runtime) ListManaged(ctx context.Context) ([]runtime.ManagedContainer, 
 	defer r.mu.RUnlock()
 	out := make([]runtime.ManagedContainer, 0, len(r.sandboxes))
 	for id, e := range r.sandboxes {
-		state := runtime.ContainerStateRunning
-		switch {
-		case e.stopped:
-			state = runtime.ContainerStateStopped
-		case e.paused:
-			state = runtime.ContainerStatePaused
-		}
+		state := e.state()
 		host := e.handle.AgentHost
 		if state == runtime.ContainerStateStopped {
 			host = ""

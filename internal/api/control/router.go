@@ -15,6 +15,7 @@ import (
 type sandboxManager interface {
 	Create(ctx context.Context, opts sandbox.CreateOptions) (*sandbox.Sandbox, error)
 	Get(id string) (*sandbox.Sandbox, error)
+	Refresh(ctx context.Context, id string) (*sandbox.Sandbox, error)
 	List() []*sandbox.Sandbox
 	Destroy(ctx context.Context, id string) error
 	SetTimeout(id string, timeout time.Duration) error

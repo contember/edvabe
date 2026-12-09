@@ -27,12 +27,18 @@ func (stubAgent) WaitReady(context.Context, string, string, string) error    { r
 
 func newTestControlRouter(t *testing.T) http.Handler {
 	t.Helper()
+	h, _ := newTestControlRouterWithRuntime(t)
+	return h
+}
+
+func newTestControlRouterWithRuntime(t *testing.T) (http.Handler, *noop.Runtime) {
+	t.Helper()
 	rt := noop.New()
 	mgr, err := sandbox.NewManager(sandbox.Options{Runtime: rt, Agent: stubAgent{}})
 	if err != nil {
 		t.Fatalf("NewManager: %v", err)
 	}
-	return NewRouter(RouterOptions{Manager: mgr, Runtime: rt, Provider: stubAgent{}})
+	return NewRouter(RouterOptions{Manager: mgr, Runtime: rt, Provider: stubAgent{}}), rt
 }
 
 func TestHealthIsUnauthenticated(t *testing.T) {
@@ -449,5 +455,57 @@ func TestResumeRunningSandboxReturns409(t *testing.T) {
 	h.ServeHTTP(resumeRec, resumeReq)
 	if resumeRec.Code != http.StatusConflict {
 		t.Fatalf("resume on running sandbox status = %d, want 409 body=%s", resumeRec.Code, resumeRec.Body.String())
+	}
+}
+
+// A container stopped outside edvabe (docker stop) is reported as paused
+// and resumed by connect or the legacy resume, as in contember/edvabe issue 11.
+func TestContainerStoppedOutsideEdvabeIsReportedAndResumed(t *testing.T) {
+	h, rt := newTestControlRouterWithRuntime(t)
+	do := func(method, path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, path, strings.NewReader(body))
+		req.Header.Set("X-API-Key", "dev")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	createRec := do(http.MethodPost, "/sandboxes", `{"templateID":"base","timeout":120}`)
+	if createRec.Code != http.StatusCreated {
+		t.Fatalf("create status = %d body=%s", createRec.Code, createRec.Body.String())
+	}
+	var created sandboxResponse
+	if err := json.NewDecoder(createRec.Body).Decode(&created); err != nil {
+		t.Fatalf("decode create: %v", err)
+	}
+	id := created.SandboxID
+	ctx := context.Background()
+
+	if err := rt.Stop(ctx, id); err != nil {
+		t.Fatalf("runtime Stop: %v", err)
+	}
+	getRec := do(http.MethodGet, "/sandboxes/"+id, "")
+	var detail sandboxDetailResponse
+	if err := json.NewDecoder(getRec.Body).Decode(&detail); err != nil {
+		t.Fatalf("decode get: %v", err)
+	}
+	if detail.State != sandbox.StatePaused {
+		t.Fatalf("GET state = %q, want paused", detail.State)
+	}
+	if rec := do(http.MethodPost, "/sandboxes/"+id+"/connect", `{"timeout":60}`); rec.Code != http.StatusCreated {
+		t.Fatalf("connect status = %d, want 201 body=%s", rec.Code, rec.Body.String())
+	}
+	if rt.IsStopped(id) {
+		t.Fatal("container still stopped after connect")
+	}
+
+	if err := rt.Stop(ctx, id); err != nil {
+		t.Fatalf("runtime Stop: %v", err)
+	}
+	if rec := do(http.MethodPost, "/sandboxes/"+id+"/resume", `{"timeout":60}`); rec.Code != http.StatusCreated {
+		t.Fatalf("legacy resume status = %d, want 201 body=%s", rec.Code, rec.Body.String())
+	}
+	if rt.IsStopped(id) {
+		t.Fatal("container still stopped after legacy resume")
 	}
 }

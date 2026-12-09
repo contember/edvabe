@@ -3,6 +3,25 @@
 All notable changes to edvabe land here. Format roughly follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## Unreleased
+
+### Fixed
+
+- **`connect` starts a sandbox whose container was stopped outside
+  edvabe.** After `docker stop` (or a crash, or the Docker Desktop
+  dashboard) the registry still held the sandbox as running, so
+  `connect` answered 200 without starting the container and every port
+  call failed with a 502 after 30 s. `connect` now checks the
+  container's state: a stopped container is started again (files kept,
+  memory lost, as for a demoted sandbox) and answered with 201, also
+  when edvabe had paused the sandbox before; a container paused outside
+  edvabe is unpaused. If the start fails, `connect` returns the error
+  and the sandbox is reported as paused. `GET /sandboxes/{id}` reports
+  such a sandbox as `paused`, `pause` records it as paused instead of
+  failing with a 500, and the legacy `resume` and the dashboard's resume
+  start it. A sandbox whose container was removed answers 404. The list
+  still shows `running` until one of these calls runs.
+
 ## v0.4.3 — 2026-11-25
 
 ### Fixed

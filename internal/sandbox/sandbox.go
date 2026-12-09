@@ -83,4 +83,16 @@ type Sandbox struct {
 	// the template resolution and per-sandbox overrides.
 	CPUCount int
 	MemoryMB int
+
+	// stateGen counts lifecycle transitions, so a check that read the
+	// container without the lock can tell the state moved on meanwhile.
+	stateGen uint64
+}
+
+// setState records a lifecycle transition. The caller holds Manager.mu.
+func (s *Sandbox) setState(state State, mode PauseMode, pausedAt time.Time) {
+	s.State = state
+	s.PauseMode = mode
+	s.PausedAt = pausedAt
+	s.stateGen++
 }

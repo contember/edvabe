@@ -126,7 +126,7 @@ func getSandbox(manager sandboxManager, rt runtime.Runtime, provider versionProv
 		return
 	}
 
-	sbx, err := manager.Get(id)
+	sbx, err := manager.Refresh(r.Context(), id)
 	if err != nil {
 		if errors.Is(err, sandbox.ErrNotFound) {
 			api.WriteError(w, http.StatusNotFound, "sandbox not found")
@@ -320,7 +320,7 @@ func resumeSandbox(manager sandboxManager, provider versionProvider, w http.Resp
 		}
 	}
 	timeout := time.Duration(req.Timeout) * time.Second
-	current, err := manager.Get(id)
+	current, err := manager.Refresh(r.Context(), id)
 	if err != nil {
 		writeManagerError(w, err)
 		return
