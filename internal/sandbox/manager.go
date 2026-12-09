@@ -792,6 +792,7 @@ func (m *Manager) EnforceTimeouts(ctx context.Context) []string {
 	type expiredEntry struct {
 		id  string
 		sbx *Sandbox
+		gen uint64
 	}
 	var toKill []string
 	var toPause []expiredEntry
@@ -818,7 +819,7 @@ func (m *Manager) EnforceTimeouts(ctx context.Context) []string {
 		}
 		if !s.ExpiresAt.After(now) {
 			if s.OnTimeout == OnTimeoutPause {
-				toPause = append(toPause, expiredEntry{id: id, sbx: s})
+				toPause = append(toPause, expiredEntry{id: id, sbx: s, gen: s.stateGen})
 			} else {
 				toKill = append(toKill, id)
 				delete(m.sandboxes, id)
@@ -845,9 +846,22 @@ func (m *Manager) EnforceTimeouts(ctx context.Context) []string {
 	touched := append([]string(nil), toKill...)
 	for _, e := range toPause {
 		if err := m.rt.Pause(ctx, e.id); err != nil {
+			state, stateErr := m.rt.State(ctx, e.id)
+			m.mu.Lock()
+			if e.sbx.stateGen != e.gen {
+				// Another call changed the sandbox since the snapshot; the next sweep decides.
+				m.mu.Unlock()
+				continue
+			}
+			if stateErr == nil && state == runtime.ContainerStateStopped {
+				// A container stopped outside edvabe cannot be frozen; keep its files.
+				e.sbx.setState(StatePaused, PauseStopped, now)
+				m.mu.Unlock()
+				touched = append(touched, e.id)
+				continue
+			}
 			// Pause failed — fall back to destroy so we don't leave a
 			// half-state sandbox behind.
-			m.mu.Lock()
 			delete(m.sandboxes, e.id)
 			m.mu.Unlock()
 			_ = m.rt.Destroy(ctx, e.id)

@@ -21,6 +21,10 @@ All notable changes to edvabe land here. Format roughly follows
   failing with a 500, and the legacy `resume` and the dashboard's resume
   start it. A sandbox whose container was removed answers 404. The list
   still shows `running` until one of these calls runs.
+- **Pause on timeout keeps a sandbox whose container was stopped outside
+  edvabe.** `docker pause` fails on a stopped container, and edvabe then
+  destroyed the sandbox with its files. It now records the sandbox as
+  paused, so a later `connect` starts it again with its files.
 
 ## v0.4.3 — 2026-11-25
 
