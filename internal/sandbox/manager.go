@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"sort"
 	"sync"
 	"time"
@@ -897,7 +898,10 @@ func (m *Manager) EnforceTimeouts(ctx context.Context) []string {
 		resumed := e.sbx.State == StateRunning
 		m.mu.Unlock()
 		if resumed {
-			_ = m.rt.Unpause(ctx, e.id)
+			if err := m.rt.Unpause(ctx, e.id); err != nil {
+				// The registry says running; the next connect syncs to frozen and unpauses.
+				slog.Default().Warn("watchdog: undo pause of a resumed sandbox", "sandbox", e.id, "err", err)
+			}
 		}
 	}
 	for _, e := range toDemote {

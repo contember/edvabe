@@ -2244,6 +2244,7 @@ type hookRuntime struct {
 	*noop.Runtime
 	onDestroy func()
 	onPause   func()
+	pauses    int
 }
 
 func (h *hookRuntime) Destroy(ctx context.Context, id string) error {
@@ -2255,6 +2256,7 @@ func (h *hookRuntime) Destroy(ctx context.Context, id string) error {
 }
 
 func (h *hookRuntime) Pause(ctx context.Context, id string) error {
+	h.pauses++
 	if hook := h.onPause; hook != nil {
 		h.onPause = nil
 		hook()
@@ -2321,6 +2323,9 @@ func TestEnforceTimeoutsSkipsSandboxResumedAfterSnapshot(t *testing.T) {
 	touched := m.EnforceTimeouts(ctx)
 	if len(touched) != 1 || touched[0] != killed.ID {
 		t.Errorf("enforce touched = %v, want [%s]", touched, killed.ID)
+	}
+	if rt.pauses != 1 {
+		t.Errorf("runtime Pause calls = %d, want 1 (the API pause only)", rt.pauses)
 	}
 	assertRunning(t, m, rt, s.ID)
 }
