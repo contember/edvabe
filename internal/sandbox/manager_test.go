@@ -3,6 +3,7 @@ package sandbox
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"testing"
@@ -2105,4 +2106,240 @@ func TestEnforceTimeoutsDoesNotUndoConcurrentConnect(t *testing.T) {
 	if rt.IsStopped(s.ID) {
 		t.Error("container stopped")
 	}
+}
+
+// dockerPauseRuntime fails Pause on a container that is not running, as
+// docker pause does; State can be made to fail with stateErr.
+type dockerPauseRuntime struct {
+	*noop.Runtime
+	stateErr error
+}
+
+func (d *dockerPauseRuntime) Pause(ctx context.Context, id string) error {
+	state, err := d.Runtime.State(ctx, id)
+	if err != nil {
+		return err
+	}
+	if state != runtime.ContainerStateRunning {
+		return fmt.Errorf("container %s is %s", id, state)
+	}
+	return d.Runtime.Pause(ctx, id)
+}
+
+func (d *dockerPauseRuntime) State(ctx context.Context, id string) (runtime.ContainerState, error) {
+	if d.stateErr != nil {
+		return "", d.stateErr
+	}
+	return d.Runtime.State(ctx, id)
+}
+
+func newManagerWithDockerPause(t *testing.T, clk *fakeClock) (*Manager, *dockerPauseRuntime) {
+	t.Helper()
+	rt := &dockerPauseRuntime{Runtime: noop.New()}
+	m, err := NewManager(Options{Runtime: rt, Agent: &stubAgent{port: 49983}, Clock: clk})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	return m, rt
+}
+
+// A container paused outside edvabe fails docker pause; pause-on-timeout
+// must record it as frozen, not destroy it.
+func TestEnforceTimeoutsKeepsContainerPausedOutsideEdvabe(t *testing.T) {
+	clk := newFakeClock(time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC))
+	m, rt := newManagerWithDockerPause(t, clk)
+	ctx := context.Background()
+
+	s, err := m.Create(ctx, CreateOptions{Timeout: 30 * time.Second, OnTimeout: OnTimeoutPause})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if err := rt.Runtime.Pause(ctx, s.ID); err != nil {
+		t.Fatalf("runtime Pause: %v", err)
+	}
+	clk.Advance(31 * time.Second)
+	if touched := m.EnforceTimeouts(ctx); len(touched) != 1 || touched[0] != s.ID {
+		t.Fatalf("enforce touched = %v, want [%s]", touched, s.ID)
+	}
+
+	got, err := m.Get(s.ID)
+	if err != nil {
+		t.Fatalf("Get after the timeout: %v", err)
+	}
+	if got.State != StatePaused || got.PauseMode != PauseFrozen {
+		t.Errorf("state = %q/%q, want paused/frozen", got.State, got.PauseMode)
+	}
+	if !got.PausedAt.Equal(clk.Now()) {
+		t.Errorf("PausedAt = %v, want %v", got.PausedAt, clk.Now())
+	}
+	if !rt.IsPaused(s.ID) {
+		t.Error("container is no longer paused")
+	}
+	if _, resumed, err := m.Connect(ctx, s.ID, time.Hour); err != nil || !resumed {
+		t.Errorf("Connect = resumed %v, err %v; want resumed", resumed, err)
+	}
+}
+
+// When the pause fails and the container state cannot be read, the sweep
+// keeps the sandbox and retries; only a missing container is dropped.
+func TestEnforceTimeoutsRetriesWhenStateUnknown(t *testing.T) {
+	clk := newFakeClock(time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC))
+	m, rt := newManagerWithDockerPause(t, clk)
+	ctx := context.Background()
+
+	s, err := m.Create(ctx, CreateOptions{Timeout: 30 * time.Second, OnTimeout: OnTimeoutPause})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if err := rt.Runtime.Stop(ctx, s.ID); err != nil {
+		t.Fatalf("runtime Stop: %v", err)
+	}
+	rt.stateErr = errors.New("docker daemon timeout")
+	clk.Advance(31 * time.Second)
+	if touched := m.EnforceTimeouts(ctx); len(touched) != 0 {
+		t.Errorf("enforce touched = %v, want none", touched)
+	}
+	got, err := m.Get(s.ID)
+	if err != nil {
+		t.Fatalf("Get after a failed State: %v", err)
+	}
+	if got.State != StateRunning {
+		t.Errorf("state = %q/%q, want unchanged running", got.State, got.PauseMode)
+	}
+	if !rt.IsStopped(s.ID) {
+		t.Error("container was removed")
+	}
+
+	rt.stateErr = nil
+	if touched := m.EnforceTimeouts(ctx); len(touched) != 1 || touched[0] != s.ID {
+		t.Fatalf("retry touched = %v, want [%s]", touched, s.ID)
+	}
+	if got.State != StatePaused || got.PauseMode != PauseStopped {
+		t.Errorf("state after retry = %q/%q, want paused/stopped", got.State, got.PauseMode)
+	}
+}
+
+func TestEnforceTimeoutsDropsSandboxWhoseContainerIsGone(t *testing.T) {
+	clk := newFakeClock(time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC))
+	m, rt := newManagerWithDockerPause(t, clk)
+	ctx := context.Background()
+
+	s, err := m.Create(ctx, CreateOptions{Timeout: 30 * time.Second, OnTimeout: OnTimeoutPause})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	if err := rt.Runtime.Destroy(ctx, s.ID); err != nil {
+		t.Fatalf("runtime Destroy: %v", err)
+	}
+	clk.Advance(31 * time.Second)
+	m.EnforceTimeouts(ctx)
+	if _, err := m.Get(s.ID); !errors.Is(err, ErrNotFound) {
+		t.Errorf("Get = %v, want ErrNotFound", err)
+	}
+}
+
+// hookRuntime runs a hook once, inside the first call of the wrapped
+// method, so a test can act while the watchdog sweep is in flight.
+type hookRuntime struct {
+	*noop.Runtime
+	onDestroy func()
+	onPause   func()
+}
+
+func (h *hookRuntime) Destroy(ctx context.Context, id string) error {
+	if hook := h.onDestroy; hook != nil {
+		h.onDestroy = nil
+		hook()
+	}
+	return h.Runtime.Destroy(ctx, id)
+}
+
+func (h *hookRuntime) Pause(ctx context.Context, id string) error {
+	if hook := h.onPause; hook != nil {
+		h.onPause = nil
+		hook()
+	}
+	return h.Runtime.Pause(ctx, id)
+}
+
+func newManagerWithHooks(t *testing.T, clk *fakeClock) (*Manager, *hookRuntime) {
+	t.Helper()
+	rt := &hookRuntime{Runtime: noop.New()}
+	m, err := NewManager(Options{Runtime: rt, Agent: &stubAgent{port: 49983}, Clock: clk})
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	return m, rt
+}
+
+// pauseAndConnect pauses the sandbox through the API and connects to it,
+// as an SDK does between the watchdog's snapshot and its docker pause.
+func pauseAndConnect(t *testing.T, m *Manager, id string) {
+	t.Helper()
+	ctx := context.Background()
+	if err := m.Pause(ctx, id); err != nil {
+		t.Errorf("Pause: %v", err)
+		return
+	}
+	if _, resumed, err := m.Connect(ctx, id, time.Hour); err != nil || !resumed {
+		t.Errorf("Connect = resumed %v, err %v; want resumed", resumed, err)
+	}
+}
+
+func assertRunning(t *testing.T, m *Manager, rt *hookRuntime, id string) {
+	t.Helper()
+	got, err := m.Get(id)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if got.State != StateRunning {
+		t.Errorf("state = %q/%q, want running (connect resumed it)", got.State, got.PauseMode)
+	}
+	if rt.IsPaused(id) {
+		t.Error("container frozen after connect resumed it")
+	}
+}
+
+// A connect resumed the sandbox after the watchdog's snapshot, before its
+// pause; the watchdog must not freeze it.
+func TestEnforceTimeoutsSkipsSandboxResumedAfterSnapshot(t *testing.T) {
+	clk := newFakeClock(time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC))
+	m, rt := newManagerWithHooks(t, clk)
+	ctx := context.Background()
+
+	killed, err := m.Create(ctx, CreateOptions{Timeout: 30 * time.Second})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	s, err := m.Create(ctx, CreateOptions{Timeout: 30 * time.Second, OnTimeout: OnTimeoutPause})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	clk.Advance(31 * time.Second)
+	// The sweep destroys the expired kill-on-timeout sandbox before it pauses.
+	rt.onDestroy = func() { pauseAndConnect(t, m, s.ID) }
+	touched := m.EnforceTimeouts(ctx)
+	if len(touched) != 1 || touched[0] != killed.ID {
+		t.Errorf("enforce touched = %v, want [%s]", touched, killed.ID)
+	}
+	assertRunning(t, m, rt, s.ID)
+}
+
+// A connect resumed the sandbox while docker pause was in flight; the
+// watchdog must undo its freeze.
+func TestEnforceTimeoutsUnpausesSandboxResumedDuringPause(t *testing.T) {
+	clk := newFakeClock(time.Date(2026, 4, 15, 12, 0, 0, 0, time.UTC))
+	m, rt := newManagerWithHooks(t, clk)
+	ctx := context.Background()
+
+	s, err := m.Create(ctx, CreateOptions{Timeout: 30 * time.Second, OnTimeout: OnTimeoutPause})
+	if err != nil {
+		t.Fatalf("Create: %v", err)
+	}
+	clk.Advance(31 * time.Second)
+	rt.onPause = func() { pauseAndConnect(t, m, s.ID) }
+	if touched := m.EnforceTimeouts(ctx); len(touched) != 0 {
+		t.Errorf("enforce touched = %v, want none", touched)
+	}
+	assertRunning(t, m, rt, s.ID)
 }

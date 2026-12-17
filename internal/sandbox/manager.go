@@ -845,6 +845,13 @@ func (m *Manager) EnforceTimeouts(ctx context.Context) []string {
 
 	touched := append([]string(nil), toKill...)
 	for _, e := range toPause {
+		m.mu.Lock()
+		if e.sbx.stateGen != e.gen || e.sbx.ExpiresAt.After(now) {
+			// A pause, connect or timeout change since the snapshot; the next sweep decides.
+			m.mu.Unlock()
+			continue
+		}
+		m.mu.Unlock()
 		if err := m.rt.Pause(ctx, e.id); err != nil {
 			state, stateErr := m.rt.State(ctx, e.id)
 			m.mu.Lock()
@@ -853,11 +860,22 @@ func (m *Manager) EnforceTimeouts(ctx context.Context) []string {
 				m.mu.Unlock()
 				continue
 			}
-			if stateErr == nil && state == runtime.ContainerStateStopped {
+			switch {
+			case stateErr == nil && state == runtime.ContainerStateStopped:
 				// A container stopped outside edvabe cannot be frozen; keep its files.
 				e.sbx.setState(StatePaused, PauseStopped, now)
 				m.mu.Unlock()
 				touched = append(touched, e.id)
+				continue
+			case stateErr == nil && state == runtime.ContainerStatePaused:
+				// Already paused outside edvabe: that is the frozen state the timeout wants.
+				e.sbx.setState(StatePaused, PauseFrozen, now)
+				m.mu.Unlock()
+				touched = append(touched, e.id)
+				continue
+			case stateErr != nil && !errors.Is(stateErr, runtime.ErrContainerNotFound):
+				// The state is unknown (a transient Docker error); retry on the next sweep.
+				m.mu.Unlock()
 				continue
 			}
 			// Pause failed — fall back to destroy so we don't leave a
@@ -869,9 +887,18 @@ func (m *Manager) EnforceTimeouts(ctx context.Context) []string {
 			continue
 		}
 		m.mu.Lock()
-		e.sbx.setState(StatePaused, PauseFrozen, now)
+		if e.sbx.stateGen == e.gen && !e.sbx.ExpiresAt.After(now) {
+			e.sbx.setState(StatePaused, PauseFrozen, now)
+			m.mu.Unlock()
+			touched = append(touched, e.id)
+			continue
+		}
+		// A connect resumed the sandbox while Docker was pausing it; undo the freeze.
+		resumed := e.sbx.State == StateRunning
 		m.mu.Unlock()
-		touched = append(touched, e.id)
+		if resumed {
+			_ = m.rt.Unpause(ctx, e.id)
+		}
 	}
 	for _, e := range toDemote {
 		if err := m.rt.Stop(ctx, e.id); err != nil {
