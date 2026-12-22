@@ -3,7 +3,7 @@
 All notable changes to edvabe land here. Format roughly follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
-## Unreleased
+## v0.4.5 — 2026-12-22
 
 ### Fixed
 
@@ -17,6 +17,12 @@ All notable changes to edvabe land here. Format roughly follows
   this up, its parent templates first; with `EDVABE_REUSE_IMAGES=1`
   remove `edvabe/envd-source:latest` before that. A template without
   `setUser()` still builds and starts as root, where E2B uses `user`.
+- **Pause on timeout keeps a paused sandbox and does not freeze a resumed
+  one.** A sandbox paused outside edvabe, or one whose container state
+  could not be read, was destroyed with its files when its timeout passed.
+  It is now recorded as paused, or tried again on the next sweep. A
+  sandbox that a `connect` resumes while the timeout pauses it stays
+  running.
 
 ## v0.4.4 — 2026-12-09
 
