@@ -328,10 +328,11 @@ wait $ENVD_PID
 container's env via `HostConfig.Env` at `docker run` time from the
 template metadata. `EDVABE_START_USER` is baked into the image by the
 builder: the template's last `USER` step, inherited by child templates.
-Without one the start command runs as root, like the build steps of such a
-template; E2B runs both as `user`. Subprocess supervision is deliberately dumb — if the user's start command dies,
-envd stays up and the sandbox stays reachable. If envd dies, the
-container exits and the sandbox manager notices on its next healthcheck.
+Without one the start command runs as root, like the build steps of such
+a template; E2B runs both as `user`. Subprocess supervision is
+deliberately dumb — if the user's start command dies, envd stays up and
+the sandbox stays reachable. If envd dies, the container exits and the
+sandbox manager notices on its next healthcheck.
 
 **`readyCmd` handling.** If the template metadata has a non-empty
 `readyCmd`, the sandbox manager runs it via envd's process RPC after

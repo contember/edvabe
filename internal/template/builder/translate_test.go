@@ -34,7 +34,7 @@ func envdTail() string {
 func envdTailFor(startUser string) string {
 	startUserLines := ""
 	if startUser != "" {
-		startUserLines = "RUN id -u " + startUser + "\nENV EDVABE_START_USER=" + startUser + "\n"
+		startUserLines = "ENV EDVABE_START_USER=" + startUser + "\n" + checkStartUser
 	}
 	return "USER root\n" +
 		"RUN chown -R user:user /home/user 2>/dev/null || true\n" +
@@ -231,7 +231,7 @@ func TestTranslateRecordsTheStartCommandUser(t *testing.T) {
 			{Type: "USER", Args: []string{"builder"}},
 			{Type: "RUN", Args: []string{"whoami", "root"}},
 		}, "ENV EDVABE_START_USER=builder\n"},
-		{"the user of a user:group", []template.Step{{Type: "USER", Args: []string{"builder:staff"}}}, "RUN id -u builder\nENV EDVABE_START_USER=builder\n"},
+		{"a variable for Docker to expand", []template.Step{{Type: "USER", Args: []string{"${APP_USER:-user}"}}}, "ENV EDVABE_START_USER=${APP_USER:-user}\n"},
 		{"an explicit root", []template.Step{{Type: "USER", Args: []string{"root"}}}, "ENV EDVABE_START_USER=root\n"},
 		{"nothing of its own without a USER step", []template.Step{{Type: "RUN", Args: []string{"whoami"}}}, ""},
 	}

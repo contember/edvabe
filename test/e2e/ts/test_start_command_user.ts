@@ -49,8 +49,13 @@ for (const image of ['oven/bun:slim', 'ubuntu:24.04']) {
       const { saw } = await startCommandOf(`${name}-home`, base().setEnvs({ HOME: '/opt' }).setUser('user'))
       assert.equal(saw, `user user /opt ${PATH}`)
     })
+    await t.test('a variable, a numeric id and a group', async () => {
+      const template = base().setEnvs({ APP_USER: '1500' }).runCmd('/usr/sbin/useradd -u 1500 -m app', { user: 'root' }).setUser('${APP_USER:-user}:app')
+      const { saw } = await startCommandOf(`${name}-variable`, template)
+      assert.equal(saw, `app app /home/app ${PATH}`)
+    })
     await t.test('an unknown user fails the build', async () => {
-      await assert.rejects(startCommandOf(`${name}-unknown`, base().setUser('nobody-here')))
+      await assert.rejects(Template.build(base().setUser('nobody-here').setStartCmd(START, waitForFile('/tmp/start-pid')), `${name}-unknown`))
     })
   })
 }

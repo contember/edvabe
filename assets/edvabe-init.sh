@@ -25,8 +25,8 @@ set -e
 ENVD_PID=$!
 
 if [ -n "$EDVABE_START_CMD" ]; then
-    START_USER="${EDVABE_START_USER:-root}"
-    if [ "$START_USER" = root ]; then
+    START_USER="${EDVABE_START_USER%%:*}"
+    if [ "${START_USER:-root}" = root ]; then
         sh -c "$EDVABE_START_CMD" &
     else
         # Docker's default for root; a HOME the template set is kept.
@@ -34,7 +34,7 @@ if [ -n "$EDVABE_START_CMD" ]; then
             HOME=$(getent passwd "$START_USER" | cut -d: -f6)
         fi
         # Not su: on Ubuntu its PAM session replaces the template's PATH.
-        HOME="$HOME" USER="$START_USER" LOGNAME="$START_USER" \
+        HOME="$HOME" USER="$(id -un "$START_USER")" LOGNAME="$(id -un "$START_USER")" \
             setpriv --reuid "$(id -u "$START_USER")" --regid "$(id -g "$START_USER")" --init-groups \
             sh -c "$EDVABE_START_CMD" &
     fi

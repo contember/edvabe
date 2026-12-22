@@ -41,6 +41,11 @@ const DefaultEnvdInitPath = "/usr/local/bin/edvabe-init"
 // startUserEnv names the account edvabe-init runs the startCmd as.
 const startUserEnv = "EDVABE_START_USER"
 
+// checkStartUser fails the build when edvabe-init could not run the startCmd
+// as that user: otherwise only the sandbox's container log would tell.
+const checkStartUser = `RUN u="${EDVABE_START_USER%%:*}" && id -u "$u" && ` +
+	`{ [ "$u" = root ] || setpriv --reuid 0 --regid 0 --init-groups true; }` + "\n"
+
 // Input is the translator's sole argument. All fields are required
 // except where noted; the zero value is not usable.
 type Input struct {
@@ -245,11 +250,10 @@ func Translate(in Input) (*Output, error) {
 	fmt.Fprintf(&df, "COPY --from=%s /usr/local/bin/envd /usr/local/bin/envd\n", EnvdSourceImage)
 	fmt.Fprintf(&df, "COPY --from=%s /usr/local/bin/edvabe-init %s\n", EnvdSourceImage, DefaultEnvdInitPath)
 	// Only for an explicit USER step, so a child template keeps its parent's
-	// value. An unknown user fails the build here, not the start command later.
+	// value. Written as in the USER line, so Docker expands variables in it.
 	if userStepSeen {
-		startUser, _, _ := strings.Cut(currentUser, ":")
-		fmt.Fprintf(&df, "RUN id -u %s\n", startUser)
-		fmt.Fprintf(&df, "ENV %s=%s\n", startUserEnv, quoteEnvValue(startUser))
+		fmt.Fprintf(&df, "ENV %s=%s\n", startUserEnv, currentUser)
+		df.WriteString(checkStartUser)
 	}
 	fmt.Fprintf(&df, "CMD [%q]\n", DefaultEnvdInitPath)
 
