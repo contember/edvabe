@@ -244,10 +244,12 @@ func Translate(in Input) (*Output, error) {
 	df.WriteString("RUN chown -R user:user /home/user 2>/dev/null || true\n")
 	fmt.Fprintf(&df, "COPY --from=%s /usr/local/bin/envd /usr/local/bin/envd\n", EnvdSourceImage)
 	fmt.Fprintf(&df, "COPY --from=%s /usr/local/bin/edvabe-init %s\n", EnvdSourceImage, DefaultEnvdInitPath)
-	// Only for an explicit USER step: without one, a child template keeps
-	// its parent's value and any other image falls back to edvabe-init's "user".
+	// Only for an explicit USER step, so a child template keeps its parent's
+	// value. An unknown user fails the build here, not the start command later.
 	if userStepSeen {
-		fmt.Fprintf(&df, "ENV %s=%s\n", startUserEnv, quoteEnvValue(currentUser))
+		startUser, _, _ := strings.Cut(currentUser, ":")
+		fmt.Fprintf(&df, "RUN id -u %s\n", startUser)
+		fmt.Fprintf(&df, "ENV %s=%s\n", startUserEnv, quoteEnvValue(startUser))
 	}
 	fmt.Fprintf(&df, "CMD [%q]\n", DefaultEnvdInitPath)
 

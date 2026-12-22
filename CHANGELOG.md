@@ -7,13 +7,14 @@ All notable changes to edvabe land here. Format roughly follows
 
 ### Fixed
 
-- **The start command runs as the template's user, not as root.** As in
-  E2B, it now runs as the last `setUser()` of the template, inherited from
-  the parent template, or as `user` when there is none, with that user's
-  `HOME`. A process the start command leaves behind can now be signalled
-  from inside the sandbox by the default user. Rebuild existing templates
-  to pick this up. A start command that needs root must use `sudo` or
-  `setUser('root')`, as it already must in E2B.
+- **The start command runs as the user the template sets, not as root.**
+  As in E2B, it now runs as the last `setUser()` of the template, also when
+  that is in its parent template, with that user's `HOME`. So the sandbox's
+  default user can signal a process the start command left behind. The
+  template build fails when that user does not exist. Rebuild a template to
+  pick this up, its parent templates first; with `EDVABE_REUSE_IMAGES=1`
+  remove `edvabe/envd-source:latest` before that. A template without
+  `setUser()` still builds and starts as root, where E2B uses `user`.
 
 ## v0.4.4 — 2026-12-09
 

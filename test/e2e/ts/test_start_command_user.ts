@@ -1,6 +1,7 @@
 /*
- * The start command runs as the template's user, as in E2B: the last setUser(), inherited from the
- * parent template, or `user`. Same environment as test_template_build.ts.
+ * The start command runs as the user the template sets, as in E2B: the last setUser(), also one of the
+ * parent template. Without one it runs as root, as the build steps do. Same environment as
+ * test_template_build.ts.
  */
 
 import { test } from 'node:test'
@@ -8,7 +9,8 @@ import assert from 'node:assert/strict'
 
 import { Template, Sandbox, waitForFile, type TemplateBuilder } from 'e2b'
 
-const START = 'echo "$(id -un) $HOME $MARKER" > /tmp/start-user && echo $$ > /tmp/start-pid && exec sleep infinity'
+const PATH = '/opt/tool/bin:/usr/local/bin:/usr/bin:/bin'
+const START = 'echo "$(id -un) $(id -gn) $HOME $PATH" > /tmp/start-user && echo $$ > /tmp/start-pid && exec sleep infinity'
 
 /** Builds the template under `name`. Returns what its start command saw and whether the default user can stop it. */
 async function startCommandOf(name: string, template: TemplateBuilder) {
@@ -23,22 +25,32 @@ async function startCommandOf(name: string, template: TemplateBuilder) {
   }
 }
 
-test('the start command runs as the user of the template', { timeout: 300_000 }, async t => {
-  const name = `edvabe-start-user-${Date.now()}`
-  const base = () => Template().fromImage('oven/bun:slim').setEnvs({ MARKER: 'env-kept' })
-  const asUser = { saw: 'user /home/user env-kept', kill: 'stopped' }
-  const asRoot = { saw: 'root /root env-kept', kill: 'refused' }
+// Ubuntu for its PAM setup, which replaces PATH in a login session.
+for (const image of ['oven/bun:slim', 'ubuntu:24.04']) {
+  test(`the start command runs as the user of the template (${image})`, { timeout: 300_000 }, async t => {
+    const name = `edvabe-start-user-${image.replace(/\W/g, '-')}-${Date.now()}`
+    const base = () => Template().fromImage(image).setEnvs({ PATH })
+    const asUser = { saw: `user user /home/user ${PATH}`, kill: 'stopped' }
+    const asRoot = { saw: `root root /root ${PATH}`, kill: 'refused' }
 
-  await t.test('the last setUser()', async () => {
-    assert.deepEqual(await startCommandOf(name, base().setUser('root').setUser('user')), asUser)
+    await t.test('the last setUser()', async () => {
+      assert.deepEqual(await startCommandOf(name, base().setUser('root').setUser('user')), asUser)
+    })
+    await t.test('the user of the parent template', async () => {
+      assert.deepEqual(await startCommandOf(`${name}-child`, Template().fromTemplate(name)), asUser)
+    })
+    await t.test('root when the template asks for it', async () => {
+      assert.deepEqual(await startCommandOf(`${name}-root`, base().setUser('root')), asRoot)
+    })
+    await t.test('root without setUser(), as the build steps', async () => {
+      assert.deepEqual(await startCommandOf(`${name}-default`, base()), asRoot)
+    })
+    await t.test("the template's own HOME", async () => {
+      const { saw } = await startCommandOf(`${name}-home`, base().setEnvs({ HOME: '/opt' }).setUser('user'))
+      assert.equal(saw, `user user /opt ${PATH}`)
+    })
+    await t.test('an unknown user fails the build', async () => {
+      await assert.rejects(startCommandOf(`${name}-unknown`, base().setUser('nobody-here')))
+    })
   })
-  await t.test('user by default', async () => {
-    assert.deepEqual(await startCommandOf(`${name}-default`, base()), asUser)
-  })
-  await t.test('root when the template asks for it', async () => {
-    assert.deepEqual(await startCommandOf(`${name}-root`, base().setUser('root')), asRoot)
-  })
-  await t.test('the user of the parent template', async () => {
-    assert.deepEqual(await startCommandOf(`${name}-child`, Template().fromTemplate(`${name}-root`)), asRoot)
-  })
-})
+}

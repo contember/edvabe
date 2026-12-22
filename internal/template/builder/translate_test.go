@@ -32,15 +32,15 @@ func envdTail() string {
 
 // envdTailFor is the tail of a template whose last USER step names startUser.
 func envdTailFor(startUser string) string {
-	startUserLine := ""
+	startUserLines := ""
 	if startUser != "" {
-		startUserLine = "ENV EDVABE_START_USER=" + startUser + "\n"
+		startUserLines = "RUN id -u " + startUser + "\nENV EDVABE_START_USER=" + startUser + "\n"
 	}
 	return "USER root\n" +
 		"RUN chown -R user:user /home/user 2>/dev/null || true\n" +
 		"COPY --from=edvabe/envd-source:latest /usr/local/bin/envd /usr/local/bin/envd\n" +
 		"COPY --from=edvabe/envd-source:latest /usr/local/bin/edvabe-init /usr/local/bin/edvabe-init\n" +
-		startUserLine +
+		startUserLines +
 		"CMD [\"/usr/local/bin/edvabe-init\"]\n"
 }
 
@@ -231,6 +231,7 @@ func TestTranslateRecordsTheStartCommandUser(t *testing.T) {
 			{Type: "USER", Args: []string{"builder"}},
 			{Type: "RUN", Args: []string{"whoami", "root"}},
 		}, "ENV EDVABE_START_USER=builder\n"},
+		{"the user of a user:group", []template.Step{{Type: "USER", Args: []string{"builder:staff"}}}, "RUN id -u builder\nENV EDVABE_START_USER=builder\n"},
 		{"an explicit root", []template.Step{{Type: "USER", Args: []string{"root"}}}, "ENV EDVABE_START_USER=root\n"},
 		{"nothing of its own without a USER step", []template.Step{{Type: "RUN", Args: []string{"whoami"}}}, ""},
 	}
