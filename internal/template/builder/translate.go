@@ -38,6 +38,9 @@ const EnvdSourceImage = "edvabe/envd-source:latest"
 // the lifetime of the sandbox.
 const DefaultEnvdInitPath = "/usr/local/bin/edvabe-init"
 
+// startUserEnv names the account edvabe-init runs the startCmd as.
+const startUserEnv = "EDVABE_START_USER"
+
 // Input is the translator's sole argument. All fields are required
 // except where noted; the zero value is not usable.
 type Input struct {
@@ -75,7 +78,8 @@ type Output struct {
 //  1. FROM <base>
 //  2. one or more lines per step, in order
 //  3. an envd injection tail that copies envd + edvabe-init from the
-//     EnvdSourceImage and rewrites CMD to the edvabe-init wrapper
+//     EnvdSourceImage, records the last USER for the startCmd and
+//     rewrites CMD to the edvabe-init wrapper
 //
 // startCmd / readyCmd are *not* emitted into the Dockerfile — they
 // travel through the sandbox manager as EDVABE_START_CMD /
@@ -120,6 +124,7 @@ func Translate(in Input) (*Output, error) {
 	// one RUN and then restore; explicit USER steps update the
 	// persistent value directly.
 	currentUser := "root"
+	userStepSeen := false
 
 	seenHashes := make(map[string]struct{})
 	var requiredHashes []string
@@ -206,6 +211,7 @@ func Translate(in Input) (*Output, error) {
 				return nil, fmt.Errorf("builder: translator: step %d: USER requires an arg", i)
 			}
 			currentUser = step.Args[0]
+			userStepSeen = true
 			fmt.Fprintf(&df, "USER %s\n", currentUser)
 
 		case "ENV":
@@ -238,6 +244,11 @@ func Translate(in Input) (*Output, error) {
 	df.WriteString("RUN chown -R user:user /home/user 2>/dev/null || true\n")
 	fmt.Fprintf(&df, "COPY --from=%s /usr/local/bin/envd /usr/local/bin/envd\n", EnvdSourceImage)
 	fmt.Fprintf(&df, "COPY --from=%s /usr/local/bin/edvabe-init %s\n", EnvdSourceImage, DefaultEnvdInitPath)
+	// Only for an explicit USER step: without one, a child template keeps
+	// its parent's value and any other image falls back to edvabe-init's "user".
+	if userStepSeen {
+		fmt.Fprintf(&df, "ENV %s=%s\n", startUserEnv, quoteEnvValue(currentUser))
+	}
 	fmt.Fprintf(&df, "CMD [%q]\n", DefaultEnvdInitPath)
 
 	return &Output{

@@ -10,6 +10,8 @@
 #      alongside envd (fire-and-forget; supervision is deliberately
 #      dumb — if the user command dies envd stays up, and if envd
 #      dies the container exits and the sandbox manager notices).
+#      As in E2B it runs as the template's last USER, which the builder
+#      bakes into the image as EDVABE_START_USER, or as "user".
 #   3. wait on envd so the container stays alive as long as envd does.
 #
 # EDVABE_READY_CMD is not used here — the sandbox manager runs it
@@ -22,7 +24,7 @@ set -e
 ENVD_PID=$!
 
 if [ -n "$EDVABE_START_CMD" ]; then
-    sh -c "$EDVABE_START_CMD" &
+    su -s /bin/sh -c "$EDVABE_START_CMD" "${EDVABE_START_USER:-user}" &
 fi
 
 wait "$ENVD_PID"

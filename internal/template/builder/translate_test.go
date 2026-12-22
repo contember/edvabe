@@ -27,10 +27,20 @@ func userPreamble() string {
 }
 
 func envdTail() string {
+	return envdTailFor("")
+}
+
+// envdTailFor is the tail of a template whose last USER step names startUser.
+func envdTailFor(startUser string) string {
+	startUserLine := ""
+	if startUser != "" {
+		startUserLine = "ENV EDVABE_START_USER=" + startUser + "\n"
+	}
 	return "USER root\n" +
 		"RUN chown -R user:user /home/user 2>/dev/null || true\n" +
 		"COPY --from=edvabe/envd-source:latest /usr/local/bin/envd /usr/local/bin/envd\n" +
 		"COPY --from=edvabe/envd-source:latest /usr/local/bin/edvabe-init /usr/local/bin/edvabe-init\n" +
+		startUserLine +
 		"CMD [\"/usr/local/bin/edvabe-init\"]\n"
 }
 
@@ -91,7 +101,7 @@ func TestTranslateRunWithUserSandwich(t *testing.T) {
 		"RUN apt-get update && apt-get install -y curl\n" +
 		"USER user\n" +
 		"RUN whoami\n" +
-		envdTail()
+		envdTailFor("user")
 	if got != want {
 		t.Fatalf("mismatch:\nwant:\n%s\ngot:\n%s", want, got)
 	}
@@ -207,6 +217,36 @@ func TestTranslateUserStep(t *testing.T) {
 	})
 	if !strings.Contains(got, "USER builder\n") {
 		t.Fatalf("missing USER:\n%s", got)
+	}
+}
+
+func TestTranslateRecordsTheStartCommandUser(t *testing.T) {
+	tests := []struct {
+		name  string
+		steps []template.Step
+		want  string
+	}{
+		{"the last USER step", []template.Step{
+			{Type: "USER", Args: []string{"root"}},
+			{Type: "USER", Args: []string{"builder"}},
+			{Type: "RUN", Args: []string{"whoami", "root"}},
+		}, "ENV EDVABE_START_USER=builder\n"},
+		{"an explicit root", []template.Step{{Type: "USER", Args: []string{"root"}}}, "ENV EDVABE_START_USER=root\n"},
+		{"nothing of its own without a USER step", []template.Step{{Type: "RUN", Args: []string{"whoami"}}}, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := translateFixture(t, Input{FromTemplateImage: "edvabe/user-parent:latest", Steps: tt.steps})
+			if tt.want == "" {
+				if strings.Contains(got, "EDVABE_START_USER") {
+					t.Fatalf("overrides the parent template's user:\n%s", got)
+				}
+				return
+			}
+			if !strings.Contains(got, tt.want) {
+				t.Fatalf("missing %q in:\n%s", tt.want, got)
+			}
+		})
 	}
 }
 

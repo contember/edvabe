@@ -3,6 +3,18 @@
 All notable changes to edvabe land here. Format roughly follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## Unreleased
+
+### Fixed
+
+- **The start command runs as the template's user, not as root.** As in
+  E2B, it now runs as the last `setUser()` of the template, inherited from
+  the parent template, or as `user` when there is none, with that user's
+  `HOME`. A process the start command leaves behind can now be signalled
+  from inside the sandbox by the default user. Rebuild existing templates
+  to pick this up. A start command that needs root must use `sudo` or
+  `setUser('root')`, as it already must in E2B.
+
 ## v0.4.4 — 2026-12-09
 
 ### Fixed

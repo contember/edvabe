@@ -112,8 +112,8 @@ COPY --from=envd-builder --chmod=0755 /envd /usr/local/bin/envd
 # assets/edvabe-init.sh, shipped alongside this Dockerfile).
 COPY --chmod=0755 edvabe-init.sh /usr/local/bin/edvabe-init
 
-# envd needs root to manage processes; edvabe-init launches startCmd
-# which switches to user via sudo --preserve-env.
+# envd needs root to manage processes; edvabe-init launches startCmd as
+# user, and startCmd itself goes back to root via sudo --preserve-env.
 USER root
 WORKDIR /home/user
 
